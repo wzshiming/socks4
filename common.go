@@ -119,17 +119,6 @@ func readBytes(r io.Reader) ([]byte, error) {
 	}
 }
 
-func writeBytes(w io.Writer, b []byte) error {
-	if len(b) != 0 {
-		_, err := w.Write(b)
-		if err != nil {
-			return err
-		}
-	}
-	_, err := w.Write([]byte{0})
-	return err
-}
-
 func readByte(r io.Reader) (byte, error) {
 	var buf [1]byte
 	_, err := r.Read(buf[:])
@@ -169,42 +158,25 @@ func readAddrAndUser(r io.Reader) (*AddrAndUser, error) {
 	return address, nil
 }
 
-func writeAddrAndUser(w io.Writer, addr *AddrAndUser) error {
-	var port [2]byte
-	binary.BigEndian.PutUint16(port[:], uint16(addr.Port))
-	_, err := w.Write(port[:])
-	if err != nil {
-		return err
-	}
+func appendAddrAndUser(b []byte, addr *AddrAndUser) []byte {
+	b = append(b, byte(addr.Port>>8), byte(addr.Port))
 
-	socks4a := false
 	ip := addr.IP.To4()
-	if ip == nil {
-		if addr.Name != "" {
-			socks4a = true
-			_, err = w.Write(isSocks4a)
-		} else {
-			_, err = w.Write(isNone)
-		}
-	} else {
-		_, err = w.Write(ip)
-	}
-	if err != nil {
-		return err
+	socks4a := ip == nil && addr.Name != ""
+	switch {
+	case ip != nil:
+		b = append(b, ip...)
+	case socks4a:
+		b = append(b, isSocks4a...)
+	default:
+		b = append(b, isNone...)
 	}
 
-	err = writeBytes(w, []byte(addr.Username))
-	if err != nil {
-		return err
-	}
-
+	b = append(append(b, addr.Username...), 0)
 	if socks4a {
-		err = writeBytes(w, []byte(addr.Name))
-		if err != nil {
-			return err
-		}
+		b = append(append(b, addr.Name...), 0)
 	}
-	return nil
+	return b
 }
 
 func readAddr(r io.Reader) (*address, error) {
@@ -222,37 +194,26 @@ func readAddr(r io.Reader) (*address, error) {
 	return address, nil
 }
 
-func writeAddr(w io.Writer, addr *address) error {
-	var ip net.IP
-	var port uint16
-	if addr != nil {
-		ip = addr.IP.To4()
-		port = uint16(addr.Port)
+func appendAddr(b []byte, addr *address) []byte {
+	if addr == nil {
+		addr = &address{}
 	}
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], port)
-	_, err := w.Write(p[:])
-	if err != nil {
-		return err
+	b = append(b, byte(addr.Port>>8), byte(addr.Port))
+	if ip := addr.IP.To4(); ip != nil {
+		return append(b, ip...)
 	}
-
-	if ip == nil {
-		_, err = w.Write(isNone)
-	} else {
-		_, err = w.Write(ip)
-	}
-	return err
+	return append(b, isNone...)
 }
 
-func writeAddrAndUserWithStr(w io.Writer, addr, username string) error {
+func appendAddrAndUserWithStr(b []byte, addr, username string) ([]byte, error) {
 	host, port, err := splitHostPort(addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return writeAddrAndUser(w, &AddrAndUser{address: address{IP: ip, Port: port}, Username: username})
+		return appendAddrAndUser(b, &AddrAndUser{address: address{IP: ip, Port: port}, Username: username}), nil
 	}
-	return writeAddrAndUser(w, &AddrAndUser{address: address{Name: host, Port: port}, Username: username})
+	return appendAddrAndUser(b, &AddrAndUser{address: address{Name: host, Port: port}, Username: username}), nil
 }
 
 func splitHostPort(address string) (string, int, error) {
