@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"time"
 )
 
@@ -114,16 +115,6 @@ func (d *Dialer) do(ctx context.Context, cmd Command, address string) (net.Conn,
 		return nil, err
 	}
 
-	c, err := d.connect(ctx, conn, cmd, address)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	return c, nil
-}
-
-func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, address string) (net.Conn, error) {
 	if d.Timeout != 0 {
 		deadline := time.Now().Add(d.Timeout)
 		if d, ok := ctx.Deadline(); !ok || deadline.Before(d) {
@@ -132,17 +123,62 @@ func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, addres
 			ctx = subCtx
 		}
 	}
+	stop := closeOnDone(ctx, conn)
+	c, err := d.connect(ctx, conn, cmd, address)
+	if stop() {
+		if c != nil {
+			_ = c.Close()
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			// The error of the deadline of conn, which passes at the same time.
+			return nil, &net.OpError{Op: "read", Net: "tcp", Source: conn.LocalAddr(), Addr: conn.RemoteAddr(), Err: os.ErrDeadlineExceeded}
+		}
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	return c, nil
+}
+
+// closeOnDone closes conn once ctx is done, which ends the handshake on it,
+// whether or not conn has deadlines, until stop is called, which tells
+// whether it did.
+func closeOnDone(ctx context.Context, conn net.Conn) (stop func() bool) {
+	if ctx.Done() == nil {
+		return func() bool { return false }
+	}
+	stopped := make(chan struct{})
+	closed := make(chan bool, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+			closed <- true
+		case <-stopped:
+			closed <- false
+		}
+	}()
+	return func() bool {
+		close(stopped)
+		return <-closed
+	}
+}
+
+func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, address string) (net.Conn, error) {
 	if deadline, ok := ctx.Deadline(); ok && !deadline.IsZero() {
 		conn.SetDeadline(deadline)
 		defer conn.SetDeadline(time.Time{})
 	}
 
-	_, err := conn.Write([]byte{socks4Version, byte(cmd)})
+	// The request is written at once, so that it takes one packet.
+	request, err := appendAddrAndUserWithStr([]byte{socks4Version, byte(cmd)}, address, d.Username)
 	if err != nil {
 		return nil, err
 	}
-
-	err = writeAddrAndUserWithStr(conn, address, d.Username)
+	_, err = conn.Write(request)
 	if err != nil {
 		return nil, err
 	}
