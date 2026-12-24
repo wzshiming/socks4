@@ -198,11 +198,8 @@ func (d *Dialer) readReply(conn net.Conn) (net.Addr, error) {
 	if i != 2 {
 		return nil, errors.New("server does not respond properly")
 	}
-	addr, err := readAddr(conn)
-	if err != nil {
-		return nil, err
-	}
 
+	// A proxy that refuses may send no more than the code.
 	if header[0] != 0 {
 		return nil, fmt.Errorf("unexpected protocol version %d in reply", header[0])
 	}
@@ -210,7 +207,7 @@ func (d *Dialer) readReply(conn net.Conn) (net.Addr, error) {
 	if rep != grantedReply {
 		return nil, fmt.Errorf("socks connection request failed: %s", rep)
 	}
-	return addr, nil
+	return readAddr(conn)
 }
 
 func (d *Dialer) resolver() *net.Resolver {

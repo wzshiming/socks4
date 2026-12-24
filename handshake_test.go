@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -153,6 +154,28 @@ func TestDialEndsWithContext(t *testing.T) {
 				t.Fatal("the conn to the proxy stays open")
 			}
 		})
+	}
+}
+
+// A proxy that refuses may close the conn after the code of its reply.
+func TestDialRefusedInShort(t *testing.T) {
+	for _, code := range []reply{rejectedReply, noIdentdReply, invalidUserReply} {
+		near, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			io.ReadFull(far, make([]byte, 2))
+			readAddrAndUser(far)
+			far.Write([]byte{0, byte(code)})
+		}()
+		dialer := &Dialer{ProxyDial: func(context.Context, string, string) (net.Conn, error) { return near, nil }}
+		conn, err := dialer.Dial("tcp", "192.0.2.1:80")
+		if err == nil {
+			conn.Close()
+			t.Fatalf("the dial succeeds, want %q", code)
+		}
+		if want := code.String(); !strings.Contains(err.Error(), want) {
+			t.Errorf("the dial fails with %q, want %q in it", err, want)
+		}
 	}
 }
 
