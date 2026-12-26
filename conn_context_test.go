@@ -130,3 +130,13 @@ func bindTest(t *testing.T, address string, port int, connect bool) int {
 	peer.Close()
 	return port
 }
+
+// TestConnContextNil checks that a nil context of ConnContext is as if there were no ConnContext.
+func TestConnContextNil(t *testing.T) {
+	server := NewServer()
+	server.Context = context.WithValue(context.Background(), clientKey{}, "server")
+	server.ConnContext = func(context.Context, net.Conn) context.Context { return nil }
+	if got := server.connContext(nil); got != server.Context {
+		t.Errorf("connContext() = %v, want the Context of the server", got)
+	}
+}
