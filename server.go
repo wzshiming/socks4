@@ -33,6 +33,11 @@ type Server struct {
 	Logger Logger
 	// Context is default context
 	Context context.Context
+	// ConnContext optionally modifies the context used for a new connection,
+	// as that of http.Server does: the dials and listens for the connection
+	// get the context it returns, or Context if that is nil. The provided ctx
+	// is Context.
+	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// BytesPool getting and returning temporary bytes for use by io.CopyBuffer
 	BytesPool BytesPool
 }
@@ -80,6 +85,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 }
 
 func (s *Server) serveConn(conn net.Conn) error {
+	ctx := s.connContext(conn)
 	if s.HandshakeTimeout > 0 {
 		conn.SetReadDeadline(time.Now().Add(s.HandshakeTimeout))
 	}
@@ -118,15 +124,15 @@ func (s *Server) serveConn(conn net.Conn) error {
 	if s.HandshakeTimeout > 0 {
 		conn.SetReadDeadline(time.Time{})
 	}
-	return s.handle(req)
+	return s.handle(ctx, req)
 }
 
-func (s *Server) handle(req *request) error {
+func (s *Server) handle(ctx context.Context, req *request) error {
 	switch req.Command {
 	case ConnectCommand:
-		return s.handleConnect(req)
+		return s.handleConnect(ctx, req)
 	case BindCommand:
-		return s.handleBind(req)
+		return s.handleBind(ctx, req)
 	default:
 		if err := sendReply(req.Conn, rejectedReply, nil); err != nil {
 			return err
@@ -135,8 +141,7 @@ func (s *Server) handle(req *request) error {
 	}
 }
 
-func (s *Server) handleConnect(req *request) error {
-	ctx := s.context()
+func (s *Server) handleConnect(ctx context.Context, req *request) error {
 	target, err := s.proxyDial(ctx, "tcp", req.DestinationAddr.Address())
 	if err != nil {
 		if err := sendReply(req.Conn, rejectedReply, nil); err != nil {
@@ -166,18 +171,21 @@ func (s *Server) handleConnect(req *request) error {
 	return tunnel(ctx, target, req.Conn, buf1, buf2)
 }
 
-func (s *Server) handleBind(req *request) error {
-	ctx := s.context()
+func (s *Server) handleBind(ctx context.Context, req *request) error {
 	addr := req.DestinationAddr.String()
 
 	var listener net.Listener
 	var err error
-	if s.ListenBindReuseTimeout > 0 {
+	// A listener of any port is of the client that asked for it alone.
+	if s.ListenBindReuseTimeout > 0 && req.DestinationAddr.Port != 0 {
 		listener, err = s.reserveListenBind.getOrNew(addr, func() (net.Listener, error) {
 			return s.proxyListenBind(ctx, "tcp", addr)
 		}, s.ListenBindReuseTimeout, s.ListenBindAcceptTimeout, s.Logger)
 	} else {
 		listener, err = s.proxyListenBind(ctx, "tcp", addr)
+		if l, ok := listener.(setDeadline); ok && err == nil && s.ListenBindAcceptTimeout > 0 {
+			l.SetDeadline(time.Now().Add(s.ListenBindAcceptTimeout))
+		}
 	}
 	if err != nil {
 		if err := sendReply(req.Conn, rejectedReply, nil); err != nil {
@@ -260,6 +268,17 @@ func (s *Server) context() context.Context {
 	return s.Context
 }
 
+// connContext is the context to serve conn with.
+func (s *Server) connContext(conn net.Conn) context.Context {
+	ctx := s.context()
+	if s.ConnContext != nil {
+		if connCtx := s.ConnContext(ctx, conn); connCtx != nil {
+			return connCtx
+		}
+	}
+	return ctx
+}
+
 // sendReply writes a reply at once, so that it takes one packet.
 func sendReply(w io.Writer, resp reply, addr *address) error {
 	_, err := w.Write(appendAddr([]byte{0, byte(resp)}, addr))
@@ -321,7 +340,16 @@ func (r *reserveListen) getOrNew(key string, newFunc func() (net.Listener, error
 			}
 		}
 	}
-	go reserve.run(reuse, accept, logger)
+	go func() {
+		reserve.run(reuse, accept, logger)
+
+		// Removed as it closes, for the next request to listen anew.
+		r.mut.Lock()
+		delete(r.reservedListeners, key)
+		reserve.base.Close()
+		r.mut.Unlock()
+		close(reserve.conns)
+	}()
 	return &holdListener{r: reserve}, nil
 }
 
@@ -330,11 +358,6 @@ type setDeadline interface {
 }
 
 func (r *reserved) run(reuse, accept time.Duration, logger Logger) {
-	defer func() {
-		r.base.Close()
-		close(r.conns)
-	}()
-
 	for {
 		if accept > 0 {
 			r.base.(setDeadline).SetDeadline(time.Now().Add(accept))
