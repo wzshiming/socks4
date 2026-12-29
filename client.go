@@ -255,6 +255,10 @@ func (l *listener) Addr() net.Addr {
 	return nil
 }
 
+// errNoCloseWrite is returned by CloseWrite if the connection below has none.
+// errors.ErrUnsupported needs a newer Go than this module.
+var errNoCloseWrite = errors.New("half-close not supported")
+
 type connect struct {
 	net.Conn
 	remoteAddr net.Addr
@@ -262,4 +266,12 @@ type connect struct {
 
 func (c *connect) RemoteAddr() net.Addr {
 	return c.remoteAddr
+}
+
+// CloseWrite shuts down the writing side of the connection if it is supported.
+func (c *connect) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return errNoCloseWrite
 }
